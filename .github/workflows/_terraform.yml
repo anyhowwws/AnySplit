@@ -193,11 +193,18 @@ jobs:
           acct=""; number=""
           if [ "$CLOUD" = aws ]; then acct=$(aws sts get-caller-identity --query Account --output text 2>/dev/null || true); fi
           number=$(sed -nE 's#^projects/([0-9]+)/.*#\1#p' <<<"${WIF:-}")
+          # $number is the platform project's (it hosts the WIF pool). The app project's
+          # own number is not a secret the job receives, so it is matched by shape:
+          # projects/<n>, a *number attribute, a Cloud Run URL.
           redact() {
             sed -E \
               ${acct:+-e "s/$acct/<account-id>/g"} \
               ${PROJECT:+-e "s/$PROJECT/<project>/g"} \
               ${number:+-e "s/$number/<project-number>/g"} \
+              -e 's/[0-9A-F]{6}-[0-9A-F]{6}-[0-9A-F]{6}/<billing-account>/g' \
+              -e 's#projects/[0-9]+#projects/<project-number>#g' \
+              -e 's/(number"?[[:space:]]*[=:][[:space:]]*"?)[0-9]{6,}/\1<project-number>/g' \
+              -e 's/-[0-9]{6,}(\.[a-z0-9-]+\.run\.app)/-<project-number>\1/g' \
               -e 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/<email>/g'
           }
           errors() { grep -E 'Error' -A4 plan.log | sed -E 's#(github\.com/(repos/)?)[^/[:space:]]+/[^/[:space:]:"]+#\1<owner>/<repo>#g' | head -c 20000; }
