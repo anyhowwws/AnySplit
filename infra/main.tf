@@ -1,5 +1,5 @@
 terraform {
-  required_version = ">= 1.10"
+  required_version = ">= 1.15"
 
   required_providers {
     aws = {
@@ -28,10 +28,6 @@ data "aws_caller_identity" "current" {}
 
 locals {
   name = "anysplit"
-
-  # Where the esbuild output lands. `cd backend && npm run build` before apply.
-  api_bundle_dir    = "${path.module}/../backend/dist/api"
-  parser_bundle_dir = "${path.module}/../backend/dist/parser"
 }
 
 # Secrets are created out-of-band with `aws ssm put-parameter --type SecureString`.

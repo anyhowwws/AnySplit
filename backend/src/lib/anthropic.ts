@@ -16,7 +16,7 @@ import { log } from './log.ts';
  *
  * The federation rule pins the JWT's `sub` to this function's exact role ARN,
  * so possession of the role is the credential. That is the same shape as the
- * GitHub Actions trust policy in infra/github_oidc.tf, one layer up.
+ * GitHub Actions trust policy that AnyPlatform owns, one layer up.
  */
 
 /** Audience the federation rule matches on. Must agree with the rule exactly. */

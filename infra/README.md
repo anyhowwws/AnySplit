@@ -2,40 +2,26 @@
 
 Terraform for AnySplit. Region defaults to `ap-southeast-1`.
 
-## One-time bootstrap (before the first `terraform init`)
+CI plans this directory on every pull request and applies it on `main`. The state
+bucket and the roles CI signs in with belong to AnyPlatform, not to this stack —
+see [Deploying](../README.md#deploying).
 
-Terraform cannot create its own state backend, so this runs first. Already done
-for the live deployment; kept here for rebuilding in a fresh account.
+## State
 
-```bash
-BUCKET=anysplit-tfstate-$(aws sts get-caller-identity --query Account --output text)
-aws s3api create-bucket --bucket "$BUCKET" --region ap-southeast-1 \
-  --create-bucket-configuration LocationConstraint=ap-southeast-1
-aws s3api put-bucket-versioning --bucket "$BUCKET" \
-  --versioning-configuration Status=Enabled
-aws s3api put-public-access-block --bucket "$BUCKET" \
-  --public-access-block-configuration \
-  BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
-printf 'bucket = "%s"\n' "$BUCKET" > backend.hcl
-```
+Remote state is in S3, in a versioned bucket AnyPlatform owns. The bucket name
+embeds the AWS account id and this repository is public, so it is supplied at
+`init` rather than committed: CI passes the `TF_STATE_BUCKET` secret, and a local
+plan uses the gitignored `backend.hcl` (copy `backend.hcl.example`).
 
-Versioning is not optional: it is the only way back if a state file is corrupted
-or a bad apply is rolled back.
+Locking uses S3 conditional writes (`use_lockfile = true`), so there is no DynamoDB
+lock table.
 
-That last line writes `backend.hcl`, which is **gitignored**. The bucket name
-embeds the AWS account id, so it is supplied to `terraform init` rather than
-committed — see `backend.tf` and `backend.hcl.example`. Every `init` in this
-directory therefore needs `-backend-config=backend.hcl`.
+## Inputs
 
-State locking uses S3 conditional writes (`use_lockfile = true`, Terraform ≥1.10),
-so there is no DynamoDB lock table to create.
-
-`terraform.tfvars` is gitignored for the same reason — it holds account and
-personal identifiers rather than secrets, but this repository is public. Copy
-`terraform.tfvars.example` and fill it in. CI passes the same values as
-`TF_VAR_*` repository secrets, and they have to be set in both places: without
-them a CI plan falls back to the variables' empty defaults and *removes* what a
-local apply configured.
+There is no `terraform.tfvars`. Identifiers that should not be in a public repo —
+the alarm and report addresses, the `/test` user id, the Anthropic federation ids —
+are read from AnyPlatform's secret store in `inputs.tf`. They are not credentials,
+so having them in state is acceptable. Actual secrets are handled differently:
 
 ## Secrets
 
@@ -95,55 +81,31 @@ session is short-lived (~15 min): static env vars freeze at export time and can
 expire midway through a CloudFront apply, whereas Terraform can re-invoke a
 credential process to refresh.
 
-CI is unaffected — GitHub Actions authenticates via OIDC role assumption, which
-is one reason to prefer pushing over applying from a laptop: the pipeline cannot
-have a session expire halfway through.
+CI is unaffected: GitHub Actions authenticates via OIDC role assumption.
 
-## Apply order
+## Planning locally
 
-**Normally you don't.** Pushing to `main` applies this directory through GitHub
-Actions — see [Deploying](../README.md#deploying). What follows is the manual
-path, for bootstrapping a new account, for recovery when the pipeline is
-broken, and for the changes CI is deliberately not allowed to make.
-
-The Lambda zips are built artefacts, so the backend must be built first.
+Applying is CI's job; a local plan is only for looking.
 
 ```bash
-cd ../backend && npm install && npm run build && cd ../infra
 AWS_PROFILE=terraform terraform init -backend-config=backend.hcl
-AWS_PROFILE=terraform terraform plan
-AWS_PROFILE=terraform terraform apply
+AWS_PROFILE=terraform terraform plan -lock=false
 ```
 
-Then deploy the Mini App, which needs the API URL from the outputs:
+## Lambda code
 
-```bash
-cd ../miniapp
-VITE_API_BASE="$(terraform -chdir=../infra output -raw api_base_url)" npm run build
-MINIAPP_BUCKET="$(terraform -chdir=../infra output -raw miniapp_bucket)"
-# Same two uploads as CI: hashed assets cached for good, everything else no-cache.
-aws s3 sync dist/assets/ "s3://$MINIAPP_BUCKET/assets/" --delete --cache-control 'public, max-age=31536000, immutable'
-aws s3 sync dist/ "s3://$MINIAPP_BUCKET/" --delete --exclude 'assets/*' --cache-control 'no-cache'
-aws cloudfront create-invalidation \
-  --distribution-id "$(terraform -chdir=../infra output -raw cloudfront_distribution_id)" \
-  --paths '/index.html'
-```
+Terraform owns each function's configuration but not its code. CI's `deploy` job
+builds the bundles and ships them after every apply, and `lambda.tf` ignores code
+changes, so a plan needs no build and never shows a code diff. The stub archive in
+`lambda.tf` is only what a brand-new function starts with.
 
-## The CI role
+## The CI roles
 
-`github_oidc.tf` defines the role GitHub Actions assumes. No AWS keys are
-stored in GitHub: Actions mints a short-lived OIDC token per job, AWS verifies
-it against the account's provider, and STS returns credentials good for one run.
-
-Two things about it are worth knowing before you change it.
-
-**The subject is matched on numeric ids, not names.** GitHub issues an
-immutable subject claim — `repo:owner@<owner-id>/name@<repo-id>:ref:...`, not
-the `repo:owner/name:...` form most guides show. Matching names alone would be
-weaker as well as wrong: names can be released and re-registered, so the policy
-would go on trusting this repository's path after somebody else claimed it. If
-a role suddenly cannot be assumed, CloudTrail records the subject that was
-actually presented:
+AnyPlatform creates `gha-anysplit-plan` (read-only, pull requests only) and
+`gha-anysplit-apply` (`main` only). Their trust policies match GitHub's immutable
+subject — `repo:owner@<owner-id>/name@<repo-id>:…` — because names can be released
+and re-registered. If a role suddenly cannot be assumed, CloudTrail records the
+subject that was actually presented:
 
 ```bash
 aws cloudtrail lookup-events \
@@ -151,23 +113,8 @@ aws cloudtrail lookup-events \
   --max-results 5 --query 'Events[].CloudTrailEvent' --output text
 ```
 
-**The permissions are scoped to the `anysplit-*` prefix**, mirroring the
-per-Lambda roles. IAM write is the dangerous part — a role that can create roles
-can escalate — so it cannot touch anything outside that prefix, and `PassRole`
-is further conditioned on `lambda.amazonaws.com`. There is no
-`dynamodb:DeleteTable`: every bill in flight lives in that table, and a change
-that forces its replacement should fail in CI and be done by a human.
-
-Tightening a policy this way means the occasional missing action. Check before
-pushing rather than after, since a denied action only surfaces partway through
-a refresh:
-
-```bash
-aws iam simulate-principal-policy \
-  --policy-source-arn "$(terraform output -raw github_actions_role_arn)" \
-  --resource-arns '*' --action-names cloudwatch:ListTagsForResource sns:ListTagsForResource \
-  --query 'EvaluationResults[?EvalDecision!=`allowed`].[EvalActionName]' --output text
-```
+Every bill in flight lives in the DynamoDB table, so it carries `prevent_destroy`:
+a change that forces its replacement fails in the plan.
 
 ## Resource inventory
 
@@ -175,7 +122,7 @@ aws iam simulate-principal-policy \
 |---|---|
 | `main.tf` | provider, locals, SSM parameter paths |
 | `backend.tf` | S3 remote state, bucket supplied via `backend.hcl` |
-| `github_oidc.tf` | OIDC provider and the role CI assumes |
+| `inputs.tf` | identifiers read from the platform secret store |
 | `dynamodb.tf` | bills table, TTL enabled |
 | `sqs.tf` | parse queue, DLQ, event source mapping |
 | `iam.tf` | one least-privilege role per Lambda |
@@ -195,5 +142,5 @@ aws iam simulate-principal-policy \
   all absent by design.
 - Log retention is set explicitly. Lambda's implicitly-created log groups never
   expire, and you pay for that indefinitely.
-- `terraform apply` should be clean and idempotent on a second run. If it isn't,
-  the usual cause is a stale `backend/dist` — rebuild before applying.
+- A plan on an unchanged `main` should show no changes. If it doesn't, something was
+  changed outside the pipeline.

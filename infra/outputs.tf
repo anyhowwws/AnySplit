@@ -25,9 +25,13 @@ output "cloudfront_distribution_id" {
   value       = aws_cloudfront_distribution.miniapp.id
 }
 
-output "github_actions_role_arn" {
-  description = "Set as the AWS_ROLE_ARN repository variable so CI can assume it."
-  value       = aws_iam_role.github_actions.arn
+output "lambda_functions" {
+  description = "Function names CI's deploy job ships code to, keyed by bundle name."
+  value = {
+    api    = aws_lambda_function.api.function_name
+    parser = aws_lambda_function.parser.function_name
+    report = aws_lambda_function.report.function_name
+  }
 }
 
 output "bills_table" {

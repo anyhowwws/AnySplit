@@ -9,7 +9,16 @@
       "WebSearch",
       "WebFetch",
       "Skill(claude-api)",
-      "Skill(claude-api:*)"
+      "Skill(claude-api:*)",
+      "Bash(terraform fmt:*)",
+      "Bash(terraform validate:*)",
+      "Bash(terraform plan:*)",
+      "Bash(terraform output:*)",
+      "Bash(gh pr create:*)",
+      "Bash(gh pr checks:*)",
+      "Bash(gh pr merge:*)",
+      "Bash(gh run watch:*)",
+      "Bash(git push -u origin:*)"
     ],
     "soft_deny": [
       "$defaults",
@@ -36,9 +45,26 @@
     "environment": [
       "**Cloud provider(s)**: AWS — Telegram bot on Lambda + DynamoDB, Terraform-managed",
       "**Repository visibility**: public (github.com/anyhowwws/AnySplit)",
-      "**Secrets management**: none in-repo — bot token / AWS creds are runtime-only, terraform.tfvars is git-ignored",
       "**Sensitive data**: none in the repo itself, but this is a PUBLIC repo — never commit real tokens, user data, or infra output containing account details",
+      "**Secrets management**: none in-repo — bot token, webhook secret and userref key are in SSM; contact details and Anthropic ids are in the AnyPlatform secret store",
+      "**Deploy policy**: CI applies. Ship by PR; merge with gh pr merge --squash only when ci-ok passes; never apply locally, never push to main, never add the allow-destroy label.",
       "**Trusted repo**: this checkout only"
+    ]
+  },
+  "permissions": {
+    "deny": [
+      "Bash(git push origin main:*)",
+      "Bash(git push origin HEAD:main:*)",
+      "Bash(git push --force:*)",
+      "Bash(git push -f:*)",
+      "Bash(terraform apply:*)",
+      "Bash(terraform destroy:*)",
+      "Bash(terraform import:*)",
+      "Bash(terraform state:*)",
+      "Bash(gh pr merge --admin:*)",
+      "Bash(gh pr merge --auto:*)",
+      "Bash(gh pr merge --merge:*)",
+      "Bash(gh pr merge --rebase:*)"
     ]
   }
 }

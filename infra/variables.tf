@@ -30,105 +30,6 @@ variable "ttl_days" {
   default     = 1
 }
 
-variable "test_user_id" {
-  description = <<-EOT
-    Telegram user ID permitted to use the /test fixture command. Empty disables
-    the command entirely, so a deployment that forgets to set it fails closed
-    rather than exposing fixtures to everyone.
-
-    Set in terraform.tfvars, which is gitignored — it is a personal identifier
-    and does not belong in version control.
-  EOT
-  type        = string
-  default     = ""
-  # Fed from a repository secret. Without this, any plan touching it prints
-  # the value into a public PR comment — see "comment plan on PR" in ci.yml.
-  sensitive = true
-}
-
-variable "github_repo" {
-  description = <<-EOT
-    The `owner/name` allowed to assume the CI role via OIDC. This is the only
-    thing separating that role from every other repository on GitHub, so it is
-    matched exactly — see github_oidc.tf. Change it if you fork this.
-  EOT
-  type        = string
-  default     = "anyhowwws/AnySplit"
-}
-
-variable "github_owner_id" {
-  description = <<-EOT
-    Numeric GitHub id of the owner in `github_repo`. Pairs with
-    `github_repo_id` to build the immutable OIDC subject — see github_oidc.tf
-    for why the names alone are not enough.
-
-      gh api repos/<owner>/<name> --jq '{owner_id: .owner.id, repo_id: .id}'
-  EOT
-  type        = string
-  default     = "101925287"
-}
-
-variable "github_repo_id" {
-  description = "Numeric GitHub id of the repository. See `github_owner_id`."
-  type        = string
-  default     = "1353577566"
-}
-
-variable "alarm_email" {
-  description = <<-EOT
-    Address that receives every alarm. Leave empty to skip the subscription —
-    but note that the alarms still exist and still fire, they simply publish to
-    a topic with no subscribers, which is indistinguishable from nothing being
-    wrong. Set this.
-
-    AWS sends a confirmation link on first apply; the subscription delivers
-    nothing until it is clicked.
-  EOT
-  type        = string
-  default     = ""
-  # Fed from a repository secret. Without this, any plan touching it prints
-  # the value into a public PR comment — see "comment plan on PR" in ci.yml.
-  sensitive = true
-}
-
-# ------------------------------------------------- workload identity federation
-#
-# The parser authenticates to the Anthropic API with no API key: it mints an
-# AWS-signed JWT asserting its own role ARN and exchanges it for a short-lived
-# token. These four values name the Console resources that exchange targets.
-#
-# None is a secret — an attacker holding all four still cannot get a token
-# without being able to assume the parser's IAM role — but they identify the
-# account, and this repository is public, so they live in terraform.tfvars
-# (gitignored) and reach CI as TF_VAR_ secrets, like every other identifier here.
-
-variable "anthropic_federation_rule_id" {
-  description = "Federation rule (fdrl_...) the token exchange targets. From Settings → Workload identity."
-  type        = string
-  default     = ""
-  # Fed from a repository secret. Without this, any plan touching it prints
-  # the value into a public PR comment — see "comment plan on PR" in ci.yml.
-  sensitive = true
-}
-
-variable "anthropic_organization_id" {
-  description = "Anthropic organization UUID that owns the federation rule."
-  type        = string
-  default     = ""
-  # Fed from a repository secret. Without this, any plan touching it prints
-  # the value into a public PR comment — see "comment plan on PR" in ci.yml.
-  sensitive = true
-}
-
-variable "anthropic_service_account_id" {
-  description = "Service account (svac_...) the minted token acts as."
-  type        = string
-  default     = ""
-  # Fed from a repository secret. Without this, any plan touching it prints
-  # the value into a public PR comment — see "comment plan on PR" in ci.yml.
-  sensitive = true
-}
-
 variable "anthropic_workspace_id" {
   description = <<-EOT
     Workspace (wrkspc_...) to scope the minted token to. Only required when the
@@ -200,26 +101,6 @@ variable "vision_calls_per_hour_alarm" {
   EOT
   type        = number
   default     = 50
-}
-
-variable "report_email" {
-  description = <<-EOT
-    Address that receives the daily usage digest (the receipt funnel, new users
-    today, total unique users) — see report.tf. Days with no receipt parsed send
-    nothing, unless receipts were submitted or failed.
-
-    Empty falls back to `alarm_email`, so a deployment that only ever set one
-    address still gets the report rather than a topic with nobody subscribed to
-    it.
-
-    AWS sends a confirmation link on first apply; nothing arrives until it is
-    clicked.
-  EOT
-  type        = string
-  default     = ""
-  # Fed from a repository secret. Without this, any plan touching it prints
-  # the value into a public PR comment — see "comment plan on PR" in ci.yml.
-  sensitive = true
 }
 
 variable "log_retention_days" {

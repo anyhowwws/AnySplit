@@ -1,0 +1,18 @@
+# Generated from AnyPlatform github/defaults.json (dependabot). No github-actions
+# updates here: action pins come from AnyPlatform workflows/ through /sync-repos.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directories: [/backend, /miniapp]
+    schedule: { interval: weekly, day: monday, time: "04:00", timezone: Asia/Singapore }
+    open-pull-requests-limit: 5
+    labels: [dependencies]
+    groups:
+      npm: { patterns: ["*"] }
+  - package-ecosystem: terraform
+    directories: [/infra]
+    schedule: { interval: weekly, day: monday, time: "04:00", timezone: Asia/Singapore }
+    open-pull-requests-limit: 5
+    labels: [dependencies]
+    groups:
+      terraform: { patterns: ["*"] }

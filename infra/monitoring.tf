@@ -148,10 +148,10 @@ resource "aws_sns_topic" "alarms" {
 resource "aws_sns_topic_subscription" "email" {
   # The address is sensitive, and count may not depend on a sensitive value.
   # Whether one is set at all is not a secret, so only that is unwrapped.
-  count     = nonsensitive(var.alarm_email != "") ? 1 : 0
+  count     = nonsensitive(local.alarm_email != "") ? 1 : 0
   topic_arn = aws_sns_topic.alarms.arn
   protocol  = "email"
-  endpoint  = var.alarm_email
+  endpoint  = local.alarm_email
 }
 
 # Anything in the DLQ means a receipt failed three times. At this volume that's

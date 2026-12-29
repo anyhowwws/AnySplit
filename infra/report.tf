@@ -15,10 +15,6 @@
 # --------------------------------------------------------------------
 
 locals {
-  # Falls back to the alarm address so a deployment that only ever set one
-  # email doesn't silently get a topic nobody is subscribed to.
-  report_email = var.report_email != "" ? var.report_email : var.alarm_email
-
   # Must match USER_COUNT_KEY in backend/src/lib/usercount.ts. It is repeated
   # here rather than passed in because it is what the IAM condition below pins
   # the report role's table access to — a variable would let a deployment widen
@@ -44,12 +40,6 @@ resource "aws_sns_topic_subscription" "report_email" {
 resource "aws_cloudwatch_log_group" "report" {
   name              = "/aws/lambda/${local.name}-report"
   retention_in_days = var.log_retention_days
-}
-
-data "archive_file" "report" {
-  type        = "zip"
-  source_dir  = "${path.module}/../backend/dist/report"
-  output_path = "${path.module}/.build/report.zip"
 }
 
 resource "aws_iam_role" "report" {
@@ -117,8 +107,7 @@ resource "aws_lambda_function" "report" {
   runtime       = "nodejs22.x"
   architectures = ["arm64"]
 
-  filename         = data.archive_file.report.output_path
-  source_code_hash = data.archive_file.report.output_base64sha256
+  filename = data.archive_file.placeholder.output_path
 
   # Six GetMetricData calls, one GetItem and one Publish; generous headroom
   # over tight.
@@ -133,6 +122,10 @@ resource "aws_lambda_function" "report" {
   }
 
   depends_on = [aws_cloudwatch_log_group.report]
+
+  lifecycle {
+    ignore_changes = [filename, source_code_hash]
+  }
 }
 
 # Fires once a day at 22:00 Singapore time — 14:00 UTC, since SGT is a fixed

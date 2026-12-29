@@ -1,0 +1,19 @@
+# Suppressions need a reason and a date (AnyPlatform standards/security-checks.md §3).
+# Both ID forms are listed: newer trivy drops the AVD- prefix.
+
+# AWS-0011: no WAF on the Mini App's distribution. Recorded 2026-12-29. It serves only
+# static files from a private bucket; the API behind it has its own throttle and
+# per-user limits. A WAF's fixed monthly cost would exceed the rest of the AWS bill.
+AVD-AWS-0011
+AWS-0011
+
+# AWS-0132: the Mini App bucket uses SSE-S3, not a customer-managed KMS key. Recorded
+# 2026-12-29. It holds only the built Mini App, which is public through CloudFront.
+AVD-AWS-0132
+AWS-0132
+
+# AWS-0095: the alarm and report SNS topics have no KMS encryption. Recorded
+# 2026-12-29. They carry alarm text and daily counts, no user data, and leave AWS as
+# plain email anyway.
+AVD-AWS-0095
+AWS-0095

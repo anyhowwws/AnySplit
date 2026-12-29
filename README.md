@@ -42,8 +42,8 @@ AnySplit/
 ## Prerequisites
 
 - **Node 22+** (CI builds on 22).
-- Terraform **≥ 1.10** (CI pins 1.10.5), and AWS credentials for a dedicated IAM
-  user. Note the `AWS_PROFILE=terraform` requirement — see
+- Terraform **1.15.8**, the version CI pins, and AWS credentials — only to run a
+  plan locally. Note the `AWS_PROFILE=terraform` requirement — see
   [infra/README.md](infra/README.md#credentials) for why the default profile does
   not work.
 - A bot token from [@BotFather](https://t.me/BotFather).
@@ -54,141 +54,95 @@ AnySplit/
 
 ## Deploying
 
-**`main` deploys itself.** A push there runs
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml), which typechecks both
-packages, builds the Lambda bundles, applies Terraform, rebuilds the Mini App
-against the live API URL, syncs it to S3, and invalidates `index.html`. A pull
-request gets its `terraform plan` posted as a comment and applies nothing.
+**`main` deploys itself, and nothing else does.** Changes ship by pull request.
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) typechecks and builds both
+packages, runs the security scanners, and posts the `terraform plan` as a comment.
+Once the PR is merged, the same workflow applies Terraform, ships the three Lambda
+bundles, rebuilds the Mini App against the live API URL, syncs it to S3, and
+invalidates `index.html`. Nobody applies from a laptop.
 
-There are no AWS keys in GitHub. CI assumes an IAM role through GitHub's OIDC
-provider, defined in [`infra/github_oidc.tf`](infra/github_oidc.tf) and scoped to
-two exact subjects — `main` and `pull_request`.
+A plan that would delete or replace anything fails the PR until the owner adds the
+`allow-destroy` label.
 
-### Repository secrets
+There are no AWS keys in GitHub. CI signs in through GitHub's OIDC provider with
+two roles: a read-only one that only pull requests can assume, and one that applies
+and deploys, which only `main` can assume.
 
-Everything CI needs, all of it as **secrets** rather than variables. Most are not
-truly confidential, but this repository is public, Actions echoes a step's inputs
-into a world-readable log, a variable prints verbatim, and several of these values
-embed the AWS account id or a personal Telegram id.
+### AnyPlatform
 
-The three `TF_VAR_*` federation values and the two email addresses matter for a
-second reason: they live in the gitignored `infra/terraform.tfvars` locally, and
-without them CI plans against the variables' empty defaults and *removes* what a
-local apply configured.
+AnySplit runs on AnyPlatform, the owner's shared setup for all of their apps. It
+provides:
 
-| Secret | Value |
+| Provided by AnyPlatform | Used here for |
 |---|---|
-| `AWS_ROLE_ARN` | `terraform -chdir=infra output -raw github_actions_role_arn` |
-| `TF_STATE_BUCKET` | the bucket in `infra/backend.hcl` |
-| `ALARM_EMAIL` | where CloudWatch alarms are delivered |
-| `REPORT_EMAIL` | where the daily usage digest is delivered |
-| `TEST_USER_ID` | Telegram user id allowed to run `/test`. Empty disables the command |
-| `ANTHROPIC_FEDERATION_RULE_ID` | `fdrl_…`, from Anthropic Console → Settings → Workload identity |
-| `ANTHROPIC_ORGANIZATION_ID` | Anthropic organization UUID owning that rule |
-| `ANTHROPIC_SERVICE_ACCOUNT_ID` | `svac_…`, the identity the minted token acts as |
+| The `gha-anysplit-plan` and `gha-anysplit-apply` roles, and the GitHub OIDC provider | CI's access to AWS |
+| The Terraform state bucket | `infra/backend.tf` |
+| Two entries in AWS Secrets Manager, `platform/anysplit-…` | The identifiers read in [`infra/inputs.tf`](infra/inputs.tf) |
+| A monthly budget with alerts | Cost |
+| The `_guard`, `_security` and `_terraform` workflows, copied in unmodified | The pipeline above |
 
-`ANTHROPIC_WORKSPACE_ID` is wired through Terraform as well, but is only needed
-when the federation rule spans more than one non-default workspace.
+CI needs three repository secrets, all written by AnyPlatform's tooling:
+`AWS_PLAN_ROLE_ARN`, `AWS_APPLY_ROLE_ARN` and `TF_STATE_BUCKET`. They are secrets
+rather than variables because each embeds the AWS account id, and this
+repository's logs are public.
 
-### One-time setup
+**Not on AnyPlatform?** These are the pieces the platform stands in for, and what
+takes each one's place:
 
-CI cannot bootstrap itself — the role it assumes is created by the very Terraform
-it runs — so a new deployment starts from a terminal.
+- **State:** a private, versioned S3 bucket, its name in the `TF_STATE_BUCKET`
+  secret.
+- **CI access:** a GitHub OIDC provider in the AWS account, and two IAM roles that
+  trust the repository's numeric ids: one read-only for `pull_request`, one that
+  can apply for `refs/heads/main`.
+- **Inputs:** the two Secrets Manager entries `infra/inputs.tf` reads, each a JSON
+  object: `platform/anysplit-owner-contacts` with `alarm_email`, `report_email` and
+  `test_user_id`, and `platform/anysplit-anthropic-federation` with `rule_id`,
+  `organization_id` and `service_account_id`.
+- **Budget:** optional; an AWS budget of your own.
 
-```bash
-# 1. Prove the parse first. It is the highest-risk part of the whole system,
-#    and everything downstream assumes it works.
-cd backend && npm install
-cp ../.env.example ../.env   # add your ANTHROPIC_API_KEY
-node --env-file=../.env --experimental-strip-types ../scripts/parse.ts ../receipts/*.jpeg
-# Looking for: the subtotal reconciles on ~9 of 10 real receipts.
+This describes how the project is put together. It is not permission to run or
+copy it: see [Licence](#licence).
 
-# 2. State bucket and SSM secrets — see infra/README.md for both.
+### Set up once, outside the pipeline
 
-# 3. First apply, which creates the CI role among everything else.
-#    AWS_PROFILE=terraform is required: the provider can't read this machine's
-#    `login_session` credentials. infra/README.md explains why.
-npm run build
-cd ../infra
-cp backend.hcl.example backend.hcl   # then set your state bucket name
-cp terraform.tfvars.example terraform.tfvars   # then fill in the values
-AWS_PROFILE=terraform terraform init -backend-config=backend.hcl
-AWS_PROFILE=terraform terraform apply
+- The bot token, webhook secret and user-reference key live in SSM — see
+  [infra/README.md](infra/README.md#secrets).
+- Telegram has to be told where the webhook is:
 
-# 4. Hand the role and bucket to GitHub, after which pushes deploy themselves.
-gh secret set AWS_ROLE_ARN --body "$(AWS_PROFILE=terraform terraform output -raw github_actions_role_arn)"
-gh secret set TF_STATE_BUCKET --body "$(grep -o '"[^"]*"' backend.hcl | tr -d '"')"
-#    ...and the six remaining secrets from the table above.
+  ```bash
+  curl -X POST "https://api.telegram.org/bot$BOT_TOKEN/setWebhook" \
+    -d "url=$(AWS_PROFILE=terraform terraform -chdir=infra output -raw webhook_url)" \
+    -d "secret_token=$WEBHOOK_SECRET"
+  ```
 
-# 5. Point Telegram at the webhook.
-curl -X POST "https://api.telegram.org/bot$BOT_TOKEN/setWebhook" \
-  -d "url=$(AWS_PROFILE=terraform terraform output -raw webhook_url)" \
-  -d "secret_token=$WEBHOOK_SECRET"
-
-# 6. BotFather -> /newapp -> attach the miniapp_url output.
-```
-
-Verify with `getWebhookInfo`; check `pending_update_count` and
-`last_error_message`.
-
-If you fork this, the CI role's trust policy names *your* repository by its
-numeric ids, so set `github_repo`, `github_owner_id` and `github_repo_id` in
-`terraform.tfvars` before that first apply — see
-[infra/github_oidc.tf](infra/github_oidc.tf) for why ids rather than names.
-
-### Deploying by hand
-
-Still supported, and still the only option for the two things CI deliberately
-cannot do: anything needing `dynamodb:DeleteTable` (the CI role does not have it —
-dropping the bills table should take a human at a terminal), and recovery when the
-pipeline itself is broken.
-
-```bash
-cd backend && npm run build
-AWS_PROFILE=terraform terraform -chdir=../infra apply
-
-cd ../miniapp
-VITE_API_BASE="$(AWS_PROFILE=terraform terraform -chdir=../infra output -raw api_base_url)" npm run build
-MINIAPP_BUCKET="$(AWS_PROFILE=terraform terraform -chdir=../infra output -raw miniapp_bucket)"
-# Same two uploads as CI: hashed assets cached for good, everything else no-cache.
-aws s3 sync dist/assets/ "s3://$MINIAPP_BUCKET/assets/" --delete --cache-control 'public, max-age=31536000, immutable'
-aws s3 sync dist/ "s3://$MINIAPP_BUCKET/" --delete --exclude 'assets/*' --cache-control 'no-cache'
-aws cloudfront create-invalidation \
-  --distribution-id "$(AWS_PROFILE=terraform terraform -chdir=../infra output -raw cloudfront_distribution_id)" \
-  --paths '/index.html'
-```
+  Verify with `getWebhookInfo`; check `pending_update_count` and
+  `last_error_message`.
+- BotFather → `/newapp` → attach the `miniapp_url` output.
 
 ## Working from another machine
 
-To *deploy* from another machine you need nothing beyond push access — that is
-the point of the pipeline above. The list below is for working locally: running
-the parse harness, or applying Terraform by hand.
-
-Everything needed is in the repo **except five things**, all deliberately
-untracked because they hold secrets or identifiers that should not be in a public
-repo. After cloning, recreate them:
+Shipping from another machine needs nothing beyond push access. For local work,
+these are untracked because they hold secrets or identifiers that should not be in
+a public repo:
 
 | What | Where it comes from |
 |---|---|
 | `.env` | `cp .env.example .env`, then paste your Anthropic key. Only needed for `scripts/parse.ts` |
-| `infra/backend.hcl` | `cp backend.hcl.example backend.hcl` — the Terraform state bucket, whose name embeds the AWS account id |
-| `infra/terraform.tfvars` | `cp terraform.tfvars.example terraform.tfvars` — the same values as the repository secrets above: alarm and report emails, the `/test` gate, and the three Anthropic federation ids |
+| `infra/backend.hcl` | `cp backend.hcl.example backend.hcl` — the Terraform state bucket, whose name embeds the AWS account id. Only needed for a local plan |
 | AWS credentials | `aws login`, plus the `terraform` profile described in [infra/README.md](infra/README.md#credentials) |
-| `node_modules/` | `npm install` in both `backend/` and `miniapp/` |
+| `node_modules/` | `npm ci` in both `backend/` and `miniapp/` |
 
-Nothing else is machine-specific. Terraform state lives in S3, so a fresh clone
-picks up the existing infrastructure on `terraform init` rather than trying to
-recreate it. The bot token, webhook secret, and user-reference HMAC key are in
-SSM and are never on disk at all.
+There is no `terraform.tfvars` any more: those values are in the platform's secret
+store. The bot token, webhook secret, and user-reference HMAC key are in SSM and
+are never on disk at all.
+
+To prove a change to receipt parsing before it ships — it is the highest-risk part
+of the whole system:
 
 ```bash
-git clone <your-repo-url> && cd AnySplit
-cp .env.example .env                       # add ANTHROPIC_API_KEY
-printf 'bucket = "anysplit-tfstate-%s"\n' \
-  "$(aws sts get-caller-identity --query Account --output text)" > infra/backend.hcl
-cp infra/terraform.tfvars.example infra/terraform.tfvars   # then fill it in
-(cd backend && npm install) && (cd miniapp && npm install)
-AWS_PROFILE=terraform terraform -chdir=infra init -backend-config=backend.hcl
+cd backend && npm ci
+node --env-file=../.env --experimental-strip-types ../scripts/parse.ts ../receipts/*.jpeg
+# Looking for: the subtotal reconciles on ~9 of 10 real receipts.
 ```
 
 ## Debugging

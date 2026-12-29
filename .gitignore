@@ -13,7 +13,7 @@ dist/
 
 # Terraform
 .terraform/
-# Holds a personal Telegram id for the /test gate.
+# Not used any more (see infra/inputs.tf), and still never to be committed.
 *.tfvars
 # Holds the state bucket name, which embeds the AWS account id.
 # Only backend.hcl.example is committed.
@@ -21,6 +21,8 @@ backend.hcl
 *.tfstate
 *.tfstate.*
 *.tfplan
+tfplan
+ci.auto.tfvars.json
 crash.log
 
 # Real receipts used for parse-accuracy testing. These are other people's
