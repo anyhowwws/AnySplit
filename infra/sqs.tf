@@ -1,10 +1,12 @@
 resource "aws_sqs_queue" "parse_dlq" {
   name                      = "${local.name}-parse-dlq"
   message_retention_seconds = 14 * 24 * 3600
+  sqs_managed_sse_enabled   = true
 }
 
 resource "aws_sqs_queue" "parse" {
-  name = "${local.name}-parse-queue"
+  name                    = "${local.name}-parse-queue"
+  sqs_managed_sse_enabled = true
 
   # Must exceed the parser's timeout, or SQS redelivers a job that is still
   # running and we pay for a duplicate vision call.
