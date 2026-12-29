@@ -18,7 +18,8 @@ provider "aws" {
 
   default_tags {
     tags = {
-      Project   = "anysplit"
+      App       = local.name # the platform's per-app budget filters on this
+      Project   = local.name
       ManagedBy = "terraform"
     }
   }
@@ -28,6 +29,9 @@ data "aws_caller_identity" "current" {}
 
 locals {
   name = "anysplit"
+
+  # AnyPlatform caps every role an app creates with this policy.
+  permissions_boundary = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:policy/app-boundary"
 }
 
 # Secrets are created out-of-band with `aws ssm put-parameter --type SecureString`.
