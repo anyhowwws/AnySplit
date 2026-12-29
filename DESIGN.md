@@ -75,7 +75,8 @@ flowchart TB
 ### What is infrastructure, what is application code
 
 Everything below is declared in Terraform. Nothing is created by hand except
-the two bootstrap items noted at the bottom.
+the SSM parameters noted at the bottom, and the CI roles and state bucket, which
+belong to AnyPlatform (see [README § AnyPlatform](README.md#anyplatform)).
 
 | AWS resource | Terraform file | Role |
 |---|---|---|
@@ -88,7 +89,6 @@ the two bootstrap items noted at the bottom.
 | S3 + CloudFront | `s3.tf`, `cloudfront.tf` | Static Mini App, private bucket, OAC only |
 | SSM Parameter Store | `main.tf` | Bot token, webhook secret, user-reference HMAC key. **No Anthropic key** |
 | IAM roles | `iam.tf` | One least-privilege role per Lambda |
-| OIDC provider + CI role | `github_oidc.tf` | Keyless deploys from GitHub Actions |
 | Log groups, metric filters, alarms, SNS | `monitoring.tf`, `lambda.tf` | Observability |
 
 | Application code | Language | Role |
@@ -99,10 +99,9 @@ the two bootstrap items noted at the bottom.
 | `miniapp/src/` | React + Vite + Tailwind | Mini App — four screens, plus a receipts list for a bill with several — static build |
 | `scripts/parse.ts` | TypeScript | Offline harness for measuring parse accuracy |
 
-Created out-of-band, because they cannot bootstrap themselves: the **S3 state
-bucket** (Terraform cannot create its own backend) and the **three SSM
-SecureStrings** — bot token, webhook secret, and user-reference HMAC key —
-which are deliberately kept out of Terraform state (see §4). There is no
+Created out-of-band: the **three SSM SecureStrings** — bot token, webhook secret,
+and user-reference HMAC key — which are deliberately kept out of Terraform state
+(see §4). There is no
 Anthropic key among them: the parser federates its IAM role instead.
 
 ### Why this shape
@@ -152,39 +151,32 @@ prevent.
 
 ### Pipeline
 
-Pushing to `main` deploys. A pull request plans and applies nothing.
+Merging a pull request deploys. A pull request itself plans and applies nothing.
 
 ```mermaid
 flowchart LR
-    subgraph build["job: build and typecheck"]
+    subgraph checks["every run"]
         direction TB
-        B1["npm ci + typecheck<br/>backend"] --> B2["esbuild bundles"]
-        B2 --> B3["typecheck miniapp"]
-        B3 --> B4["terraform fmt -check"]
-        B4 --> B5["upload lambda bundles<br/>as artifact"]
+        C1["typecheck + build<br/>backend and miniapp"]
+        C2["security scanners"]
     end
 
-    subgraph tf["job: plan / apply"]
-        direction TB
-        T1["download bundles"] --> T2["assume role via OIDC"]
-        T2 --> T3["terraform init<br/>-backend-config"]
-        T3 --> T4["terraform plan"]
-        T4 --> T5{"event?"}
-        T5 -->|"pull_request"| T6["comment plan on PR"]
-        T5 -->|"push to main"| T7["terraform apply"]
-        T7 --> T8["build Mini App with<br/>VITE_API_BASE from outputs"]
-        T8 --> T9["s3 sync (assets immutable, rest no-cache)<br/>+ invalidate /index.html"]
-    end
-
-    build --> tf
+    checks --> E{"event?"}
+    E -->|"pull_request"| P1["terraform plan<br/>(read-only role)"]
+    P1 --> P2["comment plan on PR<br/>fail if it destroys anything"]
+    E -->|"push to main"| M0["provenance guard:<br/>only a merged, green PR"]
+    M0 --> M1["terraform plan, then apply<br/>exactly that plan"]
+    M1 --> M2["ship the three Lambda bundles"]
+    M2 --> M3["build Mini App with<br/>VITE_API_BASE from outputs"]
+    M3 --> M4["s3 sync (assets immutable, rest no-cache)<br/>+ invalidate /index.html"]
 ```
 
 | Stage | Why it exists |
 |---|---|
 | Typecheck before bundling | esbuild strips types without checking them; without this step a type error ships |
-| Lambda bundles as a job artifact | The zips are inputs to `terraform plan`. Rebuilding them in the second job would produce different hashes and a spurious code diff |
-| `terraform fmt -check` | Formatting arguments belong in CI, not in review |
+| Lambda code shipped by the deploy job, not Terraform | A plan needs no build, and shows infrastructure changes only |
 | Plan-as-PR-comment | Infrastructure review happens on the diff of *effects*, not only the diff of HCL |
+| Destroy guard | A plan that deletes or replaces anything needs the owner's `allow-destroy` label |
 | Mini App built **inside** the job holding the outputs | See below — this one is scar tissue |
 | CloudFront invalidation of `/index.html` only | Hashed assets are immutable and cached forever; only the entrypoint must be invalidated |
 | `index.html` uploaded as `no-cache`, `assets/` as `immutable` | The invalidation clears CloudFront, not the client. Uploaded with no `Cache-Control`, `index.html` could be reused by a Telegram webview after a deploy, pinning it to the previous bundle |
@@ -206,8 +198,9 @@ credentials good for that run only.
 
 Two properties are deliberate:
 
-**The trust policy pins two exact subjects** — `main` and `pull_request` —
-rather than `repo:owner/name:*`. A wildcard also matches every branch, tag and
+**Two roles, one exact subject each.** Pull requests can only assume a read-only
+role; the role that applies can only be assumed from `main`. Neither trusts
+`repo:owner/name:*`. A wildcard also matches every branch, tag and
 environment, so anyone able to push a branch could apply infrastructure.
 
 **The subject is matched on numeric IDs.** GitHub issues an immutable subject
@@ -224,17 +217,15 @@ claimed it. This surfaced as a bare `Not authorized to perform
 sts:AssumeRoleWithWebIdentity`; CloudTrail's record of the subject actually
 presented is what identified it.
 
-**The role's permissions are scoped to the `anysplit-*` prefix.** IAM write is
-the dangerous part — a role that can create roles can escalate — so it cannot
-touch anything outside that prefix, and `PassRole` is further conditioned on
-`lambda.amazonaws.com`. There is no `dynamodb:DeleteTable`: every bill in
-flight lives in that table, and a change forcing its replacement should fail in
-CI and be carried out by a human.
+**The roles live outside this stack.** AnyPlatform owns them, so a bad apply here
+cannot lock CI out, and a compromised pipeline cannot widen its own trust. The
+apply role can only manage IAM roles named `anysplit-*`. The bills table carries
+`prevent_destroy`, because every bill in flight lives in it.
 
-Because this repository is public, `AWS_ROLE_ARN` and `TF_STATE_BUCKET` are
-**secrets rather than variables**. Neither is truly confidential, but Actions
+Because this repository is public, the role ARNs and `TF_STATE_BUCKET` are
+**secrets rather than variables**. None is truly confidential, but Actions
 echoes step inputs into logs, public repository logs are readable by anyone,
-and both values embed the AWS account ID. Secrets are masked; variables print
+and each value embeds the AWS account ID. Secrets are masked; variables print
 verbatim.
 
 **Fork pull requests skip the Terraform job entirely.** A fork PR receives a

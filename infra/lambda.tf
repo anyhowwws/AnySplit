@@ -11,16 +11,17 @@ resource "aws_cloudwatch_log_group" "parser" {
   retention_in_days = var.log_retention_days
 }
 
-data "archive_file" "api" {
+# Terraform owns each function's configuration, not its code: CI's deploy job
+# builds the bundles and ships them after every apply. This stub is only what a
+# brand-new function starts with, so a plan needs no build.
+data "archive_file" "placeholder" {
   type        = "zip"
-  source_dir  = local.api_bundle_dir
-  output_path = "${path.module}/.build/api.zip"
-}
+  output_path = "${path.module}/.build/placeholder.zip"
 
-data "archive_file" "parser" {
-  type        = "zip"
-  source_dir  = local.parser_bundle_dir
-  output_path = "${path.module}/.build/parser.zip"
+  source {
+    filename = "index.mjs"
+    content  = "export const handler = async () => { throw new Error('not deployed yet'); };"
+  }
 }
 
 locals {
@@ -44,8 +45,7 @@ resource "aws_lambda_function" "api" {
   runtime       = "nodejs22.x"
   architectures = ["arm64"] # cheaper per ms, and nothing here is native
 
-  filename         = data.archive_file.api.output_path
-  source_code_hash = data.archive_file.api.output_base64sha256
+  filename = data.archive_file.placeholder.output_path
 
   timeout     = 15
   memory_size = 512
@@ -54,7 +54,7 @@ resource "aws_lambda_function" "api" {
     variables = merge(local.common_env, {
       PARSE_QUEUE_URL    = aws_sqs_queue.parse.id
       SSM_WEBHOOK_SECRET = local.ssm.webhook_secret
-      TEST_USER_ID       = var.test_user_id
+      TEST_USER_ID       = local.test_user_id
 
       # Ceilings on paid vision calls. Env vars rather than constants so a limit
       # can be raised mid-incident with an apply instead of a code deploy.
@@ -65,6 +65,10 @@ resource "aws_lambda_function" "api" {
   }
 
   depends_on = [aws_cloudwatch_log_group.api]
+
+  lifecycle {
+    ignore_changes = [filename, source_code_hash]
+  }
 }
 
 # SQS-triggered. Does the vision call and the DB write, then edits the original
@@ -77,8 +81,7 @@ resource "aws_lambda_function" "parser" {
   runtime       = "nodejs22.x"
   architectures = ["arm64"]
 
-  filename         = data.archive_file.parser.output_path
-  source_code_hash = data.archive_file.parser.output_base64sha256
+  filename = data.archive_file.placeholder.output_path
 
   timeout = 60
   # Receipt images are held in memory as base64 before the API call, and more
@@ -94,12 +97,16 @@ resource "aws_lambda_function" "parser" {
 
       # Workload identity federation. Not secrets: none of these grants
       # anything without an AWS-signed JWT whose `sub` matches the rule.
-      ANTHROPIC_FEDERATION_RULE_ID = var.anthropic_federation_rule_id
-      ANTHROPIC_ORGANIZATION_ID    = var.anthropic_organization_id
-      ANTHROPIC_SERVICE_ACCOUNT_ID = var.anthropic_service_account_id
+      ANTHROPIC_FEDERATION_RULE_ID = local.anthropic_federation_rule_id
+      ANTHROPIC_ORGANIZATION_ID    = local.anthropic_organization_id
+      ANTHROPIC_SERVICE_ACCOUNT_ID = local.anthropic_service_account_id
       ANTHROPIC_WORKSPACE_ID       = var.anthropic_workspace_id
     })
   }
 
   depends_on = [aws_cloudwatch_log_group.parser]
+
+  lifecycle {
+    ignore_changes = [filename, source_code_hash]
+  }
 }

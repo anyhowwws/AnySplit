@@ -1,6 +1,5 @@
-# Remote state. The bucket and lock table must exist BEFORE the first
-# `terraform init` — Terraform cannot bootstrap its own backend. See
-# infra/README.md for the two `aws s3api` commands that create them.
+# Remote state. The bucket is created and owned by AnyPlatform, never by this
+# stack: Terraform cannot bootstrap its own backend.
 #
 # `bucket` is deliberately absent. S3 bucket names are globally unique and this
 # one is derived from the AWS account id, so hardcoding it here would publish

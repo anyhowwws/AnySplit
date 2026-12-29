@@ -1,169 +1,178 @@
+# App-owned pipeline. `test` and `deploy` belong to this app; `guard`,
+# `security`, `infra` and `ci-ok` are the standard and keep their names (the
+# public-repo ruleset and the merge hook require `ci-ok`). The three _*.yml
+# files next to this one are fixed: never edit them here.
+# Spec: AnyPlatform standards/cicd-standard.md.
+#
+# PR:   guard(changes) → security + test + infra(plan) → ci-ok → Claude merges
+# main: guard(changes + provenance) → security + test → infra(apply) → deploy
+#
+# No AWS keys exist in this repository or its secrets: every job that touches
+# AWS signs in through GitHub OIDC with a role AnyPlatform owns. Those role ARNs
+# and the state bucket are *secrets* rather than variables, even though none is
+# really confidential: this repo is public, Actions echoes a step's inputs into
+# the log, and each of them embeds the AWS account id.
+
 name: ci
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
   push:
     branches: [main]
+  workflow_dispatch: {}
+  schedule:
+    - cron: "17 3 * * 1" # weekly full security scan of main
 
-# OIDC: no long-lived AWS keys in GitHub. The role is defined in
-# infra/github_oidc.tf; `terraform output github_actions_role_arn` gives the ARN.
-#
-# Both AWS_ROLE_ARN and TF_STATE_BUCKET are *secrets* rather than variables,
-# even though neither is really confidential: this repo is public, and Actions
-# echoes a step's inputs into the log. A variable would print verbatim, and both
-# values embed the AWS account id. Secrets are masked to `***`.
 permissions:
   contents: read
-  id-token: write
-  pull-requests: write
 
-env:
-  AWS_REGION: ap-southeast-1
-  TF_IN_AUTOMATION: 'true'
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  # PRs: newest push wins. main: every run finishes, in order.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  build:
+  guard:
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      issues: write
+    uses: ./.github/workflows/_guard.yml
+    with:
+      infra-paths: "infra/"
+
+  security:
+    needs: guard
+    permissions:
+      contents: read
+    uses: ./.github/workflows/_security.yml
+    with:
+      code: ${{ needs.guard.outputs.code }}
+      deps: ${{ needs.guard.outputs.deps }}
+      workflows: ${{ needs.guard.outputs.workflows }}
+      base: ${{ needs.guard.outputs.base }}
+
+  test:
+    # Keep this name: main's older branch protection rule still requires a check
+    # called "build and typecheck" until the owner removes that rule.
     name: build and typecheck
+    needs: guard
+    if: needs.guard.outputs.code == 'true' && github.event_name != 'schedule'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: '22'
-
-      # Needed for the `fmt -check` step below. The runner image has no
-      # Terraform preinstalled, so without this the step exits 127.
-      - uses: hashicorp/setup-terraform@v3
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          terraform_version: '1.10.5'
-          terraform_wrapper: false
-
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            backend/package-lock.json
+            miniapp/package-lock.json
       - name: backend
         working-directory: backend
         run: |
-          npm install
+          npm ci
           npm run typecheck
           npm run build
-
       - name: miniapp
         working-directory: miniapp
+        env:
+          VITE_API_BASE: https://api.invalid # the deploy job builds with the real one
         run: |
-          npm install
-          npm run typecheck
+          npm ci
+          npm run build
 
-      - name: terraform fmt
-        run: terraform -chdir=infra fmt -check -recursive
+  infra:
+    needs: [guard, test]
+    if: ${{ !cancelled() && !failure() && github.event_name != 'schedule' }}
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    uses: ./.github/workflows/_terraform.yml
+    with:
+      cloud: aws
+      region: ap-southeast-1
+      plan-comment: full # full | summary
+      changed: ${{ needs.guard.outputs.infra }}
+    # Pass secrets by name, never `secrets: inherit`.
+    secrets:
+      TF_STATE_BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+      AWS_PLAN_ROLE_ARN: ${{ secrets.AWS_PLAN_ROLE_ARN }}
+      AWS_APPLY_ROLE_ARN: ${{ secrets.AWS_APPLY_ROLE_ARN }}
 
-      # The Lambda zips are inputs to `terraform plan`, so they have to survive
-      # into the terraform job or the plan shows a spurious code change.
-      - uses: actions/upload-artifact@v4
-        with:
-          name: lambda-bundles
-          path: backend/dist/
-          retention-days: 1
-
-  terraform:
-    name: plan / apply
+  deploy:
+    needs: [guard, test, infra]
+    if: >-
+      !cancelled() && !failure() &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (needs.guard.outputs.code == 'true' || needs.infra.outputs.changed == 'true' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
-    needs: build
-    # Values that live in the gitignored terraform.tfvars locally. Without them
-    # CI plans against the variables' empty defaults and *removes* what a local
-    # apply configured — which is exactly how the /test gate was silently
-    # turned off. Secrets rather than variables so they stay out of the public
-    # run log; neither is confidential, but the log is world-readable.
-    env:
-      TF_VAR_alarm_email: ${{ secrets.ALARM_EMAIL }}
-      TF_VAR_report_email: ${{ secrets.REPORT_EMAIL }}
-      TF_VAR_test_user_id: ${{ secrets.TEST_USER_ID }}
-      TF_VAR_anthropic_federation_rule_id: ${{ secrets.ANTHROPIC_FEDERATION_RULE_ID }}
-      TF_VAR_anthropic_service_account_id: ${{ secrets.ANTHROPIC_SERVICE_ACCOUNT_ID }}
-      TF_VAR_anthropic_organization_id: ${{ secrets.ANTHROPIC_ORGANIZATION_ID }}
-    # This repo is public, so pull requests can come from forks. A fork PR gets a
-    # read-only GITHUB_TOKEN regardless of the `permissions:` block above, so it
-    # cannot mint an OIDC token and cannot reach AWS — by design. Skipping the
-    # job outright means a community PR shows the build passing rather than an
-    # unexplained credentials failure. The build job above still runs on forks.
-    if: github.event.pull_request.head.repo.full_name == github.repository || github.event_name == 'push'
+    timeout-minutes: 20
+    concurrency:
+      group: deploy-main
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: lambda-bundles
-          path: backend/dist/
+          persist-credentials: false
 
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-          # Keeps the account id out of the *console* log if anything prints it.
-          # Log masking only, though: it does nothing for a value a later step
-          # reads into a script and ships out over the network rather than
-          # printing — see the redaction below, added after exactly that leaked
-          # the account id into a public PR comment.
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            backend/package-lock.json
+            miniapp/package-lock.json
+      - name: Build the Lambda bundles
+        working-directory: backend
+        run: |
+          npm ci
+          npm run build
+
+      # Requested only after the build, so credentials are held for the shortest
+      # possible window.
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ secrets.AWS_APPLY_ROLE_ARN }}
+          role-session-name: deploy-${{ github.run_id }}
+          aws-region: ap-southeast-1
           mask-aws-account-id: true
 
-      - name: account id
-        id: account
-        run: echo "id=$(aws sts get-caller-identity --query Account --output text)" >> "$GITHUB_OUTPUT"
-
-      - uses: hashicorp/setup-terraform@v3
+      # Deploy reads what Terraform created from its outputs, never literals:
+      #   terraform -chdir=infra output -raw <name>
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with:
-          terraform_version: '1.10.5'
-
-      # The state bucket name embeds the AWS account id, so it is a repository
-      # secret rather than a committed value. See infra/backend.tf.
-      - run: terraform -chdir=infra init -input=false -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}"
-
-      - name: plan
-        id: plan
-        run: terraform -chdir=infra plan -input=false -no-color -out=tfplan
-        continue-on-error: true
-
-      - name: comment plan on PR
-        if: github.event_name == 'pull_request'
-        uses: actions/github-script@v7
+          terraform_version: "1.15.8"
+          terraform_wrapper: false
+      - name: terraform init
         env:
-          PLAN: ${{ steps.plan.outputs.stdout }}
-          ACCOUNT_ID: ${{ steps.account.outputs.id }}
-        with:
-          # createComment posts straight to the GitHub API, bypassing the
-          # runner's log-masking entirely — that only redacts text as it's
-          # printed to the job's own log. So the account id embedded in every
-          # refreshed resource's ARN has to be stripped here by hand, or it
-          # lands unmasked in a public, permanent PR comment.
-          #
-          # The same goes for every secret fed to Terraform. Those variables are
-          # marked `sensitive`, so the plan should already print them as
-          # "(sensitive value)" — but that is one forgotten flag away from
-          # failing, and it did fail: a personal email sat in two PR comments for
-          # months before anyone looked. So each TF_VAR_* value is stripped here
-          # too, which also covers any variable added later. Empty values are
-          # skipped, since splitting on "" would shred the whole plan.
-          script: |
-            let plan = (process.env.PLAN || '').slice(0, 60000);
-            const accountId = process.env.ACCOUNT_ID;
-            if (accountId) plan = plan.split(accountId).join('<account-id>');
-            for (const [name, value] of Object.entries(process.env)) {
-              if (name.startsWith('TF_VAR_') && value) {
-                plan = plan.split(value).join(`<${name.slice(7)}>`);
-              }
-            }
-            await github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: `### terraform plan\n\n\`\`\`\n${plan}\n\`\`\``,
-            });
+          BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+        run: terraform -chdir=infra init -input=false -no-color -backend-config="bucket=$BUCKET" >/dev/null
 
-      - name: fail if plan failed
-        if: steps.plan.outcome == 'failure'
-        run: exit 1
-
-      - name: apply
-        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-        run: terraform -chdir=infra apply -input=false -auto-approve tfplan
+      # Terraform owns each function's configuration; its code ships from here
+      # (infra/lambda.tf ignores code changes). The function's own response is
+      # never printed: it lists the environment, and this log is public.
+      - name: Deploy Lambda code
+        run: |
+          set -euo pipefail
+          terraform -chdir=infra output -json lambda_functions > "$RUNNER_TEMP/functions.json"
+          for name in api parser report; do
+            fn=$(jq -er --arg n "$name" '.[$n]' "$RUNNER_TEMP/functions.json")
+            (cd "backend/dist/$name" && zip -q -r "$RUNNER_TEMP/$name.zip" .)
+            aws lambda update-function-code --function-name "$fn" \
+              --zip-file "fileb://$RUNNER_TEMP/$name.zip" --query CodeSha256 --output text
+            aws lambda wait function-updated-v2 --function-name "$fn"
+          done
 
       # Two uploads, two cache policies. Files under assets/ carry a content
       # hash in their name, so a change is a new name and they can be cached
@@ -175,17 +184,31 @@ jobs:
       #
       # Assets first, so the new index.html never names a file that isn't
       # there yet. The CloudFront invalidation clears the edge copy now.
-      - name: deploy mini app
-        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+      - name: Deploy the Mini App
+        working-directory: miniapp
         run: |
-          cd miniapp
-          npm install
-          VITE_API_BASE="$(terraform -chdir=../infra output -raw api_base_url)" npm run build
+          set -euo pipefail
+          npm ci
+          VITE_API_BASE="$(terraform -chdir=../infra output -raw api_base_url)"
           MINIAPP_BUCKET="$(terraform -chdir=../infra output -raw miniapp_bucket)"
+          DISTRIBUTION_ID="$(terraform -chdir=../infra output -raw cloudfront_distribution_id)"
+          export VITE_API_BASE
+          npm run build
           aws s3 sync dist/assets/ "s3://$MINIAPP_BUCKET/assets/" --delete \
             --cache-control 'public, max-age=31536000, immutable'
           aws s3 sync dist/ "s3://$MINIAPP_BUCKET/" --delete --exclude 'assets/*' \
             --cache-control 'no-cache'
-          aws cloudfront create-invalidation \
-            --distribution-id "$(terraform -chdir=../infra output -raw cloudfront_distribution_id)" \
-            --paths '/index.html'
+          aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" \
+            --paths '/index.html' --query Invalidation.Status --output text
+
+  # The one required check. Fails if anything it needs failed or was
+  # cancelled; a skipped job (plan on main, deploy on a PR) counts as fine.
+  ci-ok:
+    if: always()
+    needs: [guard, security, test, infra, deploy]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
+      - run: echo ok

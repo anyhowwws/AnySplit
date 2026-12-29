@@ -2,6 +2,8 @@
 #
 #   AWS_PROFILE=terraform terraform init -backend-config=backend.hcl
 #
+# Only for a local plan: CI takes the bucket from the TF_STATE_BUCKET secret.
+#
 # The bucket name is kept out of git because it embeds the AWS account id.
 # Regenerate the real value with:
 #

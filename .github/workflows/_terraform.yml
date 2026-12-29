@@ -1,0 +1,335 @@
+# FIXED FILE: copied byte-for-byte from AnyPlatform/workflows. Do not edit in an
+# app repo; change it in AnyPlatform and let /sync-repos roll it out.
+# Spec: AnyPlatform standards/cicd-standard.md §4, §5, §8.
+#
+# Pull request (plan identity): fmt, validate, tflint, trivy config, plan,
+#   redacted PR comment, destroy guard.
+# main (apply identity, after the caller's provenance guard): plan to a file,
+#   destroy guard against the merged PR's labels, apply exactly that plan,
+#   and only when it changes something.
+#
+# Secrets: passed by name from the caller (never `secrets: inherit`, so this
+# workflow sees only what it needs):
+#   both: TF_STATE_BUCKET
+#   aws:  AWS_PLAN_ROLE_ARN, AWS_APPLY_ROLE_ARN
+#   gcp:  GCP_WIF_PROVIDER, GCP_PLAN_SA, GCP_APPLY_SA, GCP_PROJECT_ID
+#        (GCP_PROJECT_ID also reaches Terraform as TF_VAR_project_id)
+
+name: terraform
+
+on:
+  workflow_call:
+    inputs:
+      cloud:
+        description: aws | gcp
+        type: string
+        required: true
+      working-directory:
+        type: string
+        default: infra
+      region:
+        description: AWS region (aws only)
+        type: string
+        default: ap-southeast-1
+      plan-comment:
+        description: full | summary (summary posts counts only, for repos whose addresses reveal private names)
+        type: string
+        default: full
+      changed:
+        description: "'true' when this stack's files changed (from _guard.yml)"
+        type: string
+        default: "true"
+    secrets:
+      TF_STATE_BUCKET:
+        required: true
+      AWS_PLAN_ROLE_ARN:
+        required: false
+      AWS_APPLY_ROLE_ARN:
+        required: false
+      GCP_WIF_PROVIDER:
+        required: false
+      GCP_PLAN_SA:
+        required: false
+      GCP_APPLY_SA:
+        required: false
+      GCP_PROJECT_ID:
+        required: false
+    outputs:
+      changed:
+        description: "'true' when main applied a change"
+        value: ${{ jobs.apply.outputs.changed }}
+
+permissions:
+  contents: read
+
+env:
+  TF_VERSION: "1.15.8"
+  TFLINT_VERSION: "0.66.0"
+  TFLINT_SHA256: "22be11cadc25cd02401e94c0ccc91aa63467debb8485c2a755d98f4c0a9d1e2e"
+  TRIVY_VERSION: "0.76.2"
+  TRIVY_SHA256: "bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf"
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  TF_PLUGIN_CACHE_DIR: /home/runner/.terraform.d/plugin-cache
+
+jobs:
+  plan:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      inputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: tf-plan-${{ github.event.pull_request.number }}-${{ inputs.working-directory }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    env:
+      # GCP app stacks take their project id as a variable so it is never committed.
+      TF_VAR_project_id: ${{ inputs.cloud == 'gcp' && secrets.GCP_PROJECT_ID || '' }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - if: inputs.cloud == 'aws'
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN }}
+          role-session-name: plan-${{ github.run_id }}
+          aws-region: ${{ inputs.region }}
+          mask-aws-account-id: true
+      - if: inputs.cloud == 'gcp'
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_PLAN_SA }}
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - run: mkdir -p "$TF_PLUGIN_CACHE_DIR"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.terraform.d/plugin-cache
+            ~/.tflint.d
+            ~/.cache/anyplatform-tools
+          key: tf-${{ runner.os }}-${{ hashFiles(format('{0}/**/.terraform.lock.hcl', inputs.working-directory)) }}-${{ env.TFLINT_SHA256 }}-${{ env.TRIVY_SHA256 }}
+
+      - name: Install tflint and trivy
+        working-directory: .
+        run: |
+          set -euo pipefail
+          d=~/.cache/anyplatform-tools; mkdir -p "$d"
+          if [ ! -x "$d/tflint" ]; then
+            curl -fsSL -o "$d/tflint.zip" "https://github.com/terraform-linters/tflint/releases/download/v${TFLINT_VERSION}/tflint_linux_amd64.zip"
+            echo "${TFLINT_SHA256}  $d/tflint.zip" | sha256sum -c -
+            unzip -q -o "$d/tflint.zip" -d "$d" && rm "$d/tflint.zip"
+          fi
+          if [ ! -x "$d/trivy" ]; then
+            f="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+            curl -fsSL -o "$d/$f" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/$f"
+            echo "${TRIVY_SHA256}  $d/$f" | sha256sum -c -
+            tar -xzf "$d/$f" -C "$d" trivy && rm "$d/$f"
+          fi
+          echo "$d" >> "$GITHUB_PATH"
+
+      - run: terraform fmt -check -recursive -no-color
+      - name: terraform init
+        env:
+          BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+        run: terraform init -lock=false -no-color -backend-config="bucket=$BUCKET" > init.log 2>&1 || { grep -E 'Error' -A3 init.log; exit 1; }
+      - run: terraform validate -no-color
+      - name: tflint
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          tflint --init >/dev/null
+          tflint --recursive --minimum-failure-severity=error --no-color
+      - name: trivy config
+        run: |
+          ignore=(); [ -f .trivyignore ] && ignore=(--ignorefile .trivyignore)
+          trivy config --quiet --severity HIGH,CRITICAL --exit-code 1 "${ignore[@]}" .
+
+      # -lock=false: a plan writes nothing, so PRs plan in parallel and the plan
+      # identity needs no write access to state.
+      - id: plan
+        run: |
+          set +e
+          terraform plan -lock=false -no-color -detailed-exitcode -out=tfplan > plan.log 2>&1
+          code=$?
+          set -e
+          echo "exit=$code" >> "$GITHUB_OUTPUT"
+          if [ "$code" -eq 1 ]; then exit 0; fi
+          terraform show -no-color tfplan > plan.txt
+          terraform show -json tfplan > plan.json
+          jq -r '[.resource_changes[]? | select(.change.actions | index("delete"))] | length' plan.json > destroys.txt
+          echo "destroys=$(cat destroys.txt)" >> "$GITHUB_OUTPUT"
+          grep -E '^(Plan:|No changes\.|Changes to Outputs:)' plan.log | head -1 > summary.txt || true
+
+      - name: Comment the plan (redacted)
+        if: always() && steps.plan.outputs.exit != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXIT: ${{ steps.plan.outputs.exit }}
+          DESTROYS: ${{ steps.plan.outputs.destroys }}
+          ALLOW: ${{ contains(github.event.pull_request.labels.*.name, 'allow-destroy') }}
+          MODE: ${{ inputs.plan-comment }}
+          CLOUD: ${{ inputs.cloud }}
+          DIR: ${{ inputs.working-directory }}
+          PR: ${{ github.event.pull_request.number }}
+          PROJECT: ${{ secrets.GCP_PROJECT_ID }}
+          WIF: ${{ secrets.GCP_WIF_PROVIDER }}
+        run: |
+          set -euo pipefail
+          acct=""; number=""
+          if [ "$CLOUD" = aws ]; then acct=$(aws sts get-caller-identity --query Account --output text 2>/dev/null || true); fi
+          number=$(sed -nE 's#^projects/([0-9]+)/.*#\1#p' <<<"${WIF:-}")
+          redact() {
+            sed -E \
+              ${acct:+-e "s/$acct/<account-id>/g"} \
+              ${PROJECT:+-e "s/$PROJECT/<project>/g"} \
+              ${number:+-e "s/$number/<project-number>/g"} \
+              -e 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/<email>/g'
+          }
+          errors() { grep -E 'Error' -A4 plan.log | sed -E 's#(github\.com/(repos/)?)[^/[:space:]]+/[^/[:space:]:"]+#\1<owner>/<repo>#g' | head -c 20000; }
+          {
+            echo "<!-- terraform-plan:${DIR} -->"
+            echo "### Terraform plan · \`${DIR}\` · ${GITHUB_SHA::7}"
+            case "$EXIT" in
+              0) echo "No changes." ;;
+              2) echo "**Changes infrastructure.** $(cat summary.txt 2>/dev/null || true)" ;;
+              *) echo "**Plan failed.**" ;;
+            esac
+            if [ "${DESTROYS:-0}" -gt 0 ]; then
+              if [ "$ALLOW" = true ]; then echo "> ⚠️ ${DESTROYS} resource(s) deleted or replaced, allowed by \`allow-destroy\`."
+              else echo "> ⛔ ${DESTROYS} resource(s) deleted or replaced. The owner adds the \`allow-destroy\` label to let this merge."; fi
+            fi
+            if [ "$EXIT" = 1 ]; then
+              echo; echo '```'
+              if [ "$MODE" = summary ]; then errors | sed -E 's#"[^"]*"#"<redacted>"#g'; else errors; fi
+              echo '```'
+            elif [ "$MODE" = full ]; then
+              echo; echo '<details><summary>plan</summary>'; echo; echo '```'
+              head -c 60000 plan.txt; echo '```'; echo '</details>'
+            fi
+          } | redact > comment.md
+          cat comment.md >> "$GITHUB_STEP_SUMMARY"
+          # One comment per stack, found by its marker (--edit-last would make
+          # every stack overwrite whichever stack commented last).
+          marker="<!-- terraform-plan:${DIR} -->"
+          id=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" --paginate \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"${marker}\"))) | .id" | head -1)
+          if [ -n "$id" ]; then
+            jq -n --rawfile body comment.md '{body: $body}' | gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${id}" --input - >/dev/null
+          else
+            gh pr comment "$PR" --body-file comment.md
+          fi
+
+      - name: Plan failed
+        if: steps.plan.outputs.exit == '1'
+        run: exit 1
+
+      - name: Destroy guard
+        if: steps.plan.outputs.destroys != '' && steps.plan.outputs.destroys != '0' && !contains(github.event.pull_request.labels.*.name, 'allow-destroy')
+        run: |
+          echo "::error::Plan deletes or replaces ${{ steps.plan.outputs.destroys }} resource(s). The owner adds the allow-destroy label to proceed."
+          exit 1
+
+  apply:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (inputs.changed == 'true' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: tf-apply-${{ inputs.working-directory }}
+      cancel-in-progress: false # never cancel a half-finished apply
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: read
+    outputs:
+      changed: ${{ steps.plan.outputs.exit == '2' }}
+    env:
+      # GCP app stacks take their project id as a variable so it is never committed.
+      TF_VAR_project_id: ${{ inputs.cloud == 'gcp' && secrets.GCP_PROJECT_ID || '' }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - if: inputs.cloud == 'aws'
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ secrets.AWS_APPLY_ROLE_ARN }}
+          role-session-name: apply-${{ github.run_id }}
+          aws-region: ${{ inputs.region }}
+          mask-aws-account-id: true
+      - if: inputs.cloud == 'gcp'
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_APPLY_SA }}
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - run: mkdir -p "$TF_PLUGIN_CACHE_DIR"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.terraform.d/plugin-cache
+          key: tf-apply-${{ runner.os }}-${{ hashFiles(format('{0}/**/.terraform.lock.hcl', inputs.working-directory)) }}
+
+      - name: terraform init
+        env:
+          BUCKET: ${{ secrets.TF_STATE_BUCKET }}
+        run: terraform init -no-color -backend-config="bucket=$BUCKET" > init.log 2>&1 || { grep -E 'Error' -A3 init.log; exit 1; }
+
+      # Full output stays on the runner: a public repo's logs are public.
+      - id: plan
+        run: |
+          set +e
+          terraform plan -no-color -detailed-exitcode -out=tfplan > plan.log 2>&1
+          code=$?
+          set -e
+          echo "exit=$code" >> "$GITHUB_OUTPUT"
+          if [ "$code" -eq 1 ]; then grep -E '^(│ )?Error' plan.log | sed -E 's#"[^"]*"#"<redacted>"#g' || true; exit 1; fi
+          grep -E '^(Plan:|No changes\.|Changes to Outputs:)' plan.log | head -1 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          destroys=$(terraform show -json tfplan | jq '[.resource_changes[]? | select(.change.actions | index("delete"))] | length')
+          echo "destroys=$destroys" >> "$GITHUB_OUTPUT"
+
+      # Backstop for races between merges: a destructive plan on main needs the
+      # PR it came from to carry allow-destroy.
+      - name: Destroy guard
+        if: steps.plan.outputs.destroys != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          labels=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" --jq '[.[].labels[].name] | join(",")')
+          case ",$labels," in
+            *,allow-destroy,*) echo "Destroy allowed by the merged PR's allow-destroy label." ;;
+            *) echo "::error::Plan on main deletes or replaces resources and the merged PR has no allow-destroy label. Not applying."; exit 1 ;;
+          esac
+
+      # Applies exactly the plan above; a saved plan refuses to run if state moved.
+      - name: terraform apply
+        if: steps.plan.outputs.exit == '2'
+        run: |
+          if ! terraform apply -no-color tfplan > apply.log 2>&1; then
+            grep -E '^(│ )?Error' -A3 apply.log | sed -E 's#"[^"]*"#"<redacted>"#g' || true; exit 1
+          fi
+          grep -E '^Apply complete!' apply.log | tee -a "$GITHUB_STEP_SUMMARY"

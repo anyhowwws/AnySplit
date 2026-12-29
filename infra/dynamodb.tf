@@ -23,4 +23,10 @@ resource "aws_dynamodb_table" "bills" {
     # copies of bills past the retention window we advertise.
     enabled = false
   }
+
+  # Every bill in flight lives in this table. CI's role is able to delete it, so
+  # a change that forces replacement has to fail here instead.
+  lifecycle {
+    prevent_destroy = true
+  }
 }
