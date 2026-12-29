@@ -43,8 +43,9 @@ resource "aws_cloudwatch_log_group" "report" {
 }
 
 resource "aws_iam_role" "report" {
-  name               = "${local.name}-report"
-  assume_role_policy = data.aws_iam_policy_document.lambda_assume.json
+  name                 = "${local.name}-report"
+  assume_role_policy   = data.aws_iam_policy_document.lambda_assume.json
+  permissions_boundary = local.permissions_boundary
 }
 
 data "aws_iam_policy_document" "report" {
